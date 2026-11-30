@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"sort"
@@ -108,31 +109,8 @@ func mergeSegmentBases(segmentBases []*SegmentBase, drops []*roaring.Bitmap, pat
 		_ = os.Remove(path)
 	}
 
-	// buffer the output
-	br := bufio.NewWriterSize(f, DefaultFileMergerBufferSize)
-
-	// wrap it for counting (tracking offsets)
-	cr := NewCountHashWriterWithStatsReporter(br, s)
-	w, err := NewFileWriter(cr, []byte(path))
-	if err != nil {
-		cleanup()
-		return nil, 0, err
-	}
-
-	newDocNums, numDocs, storedIndexOffset, _, _, sectionsIndexOffset, err :=
-		mergeToWriter(segmentBases, drops, chunkMode, w, closeCh, config, stats)
-	if err != nil {
-		cleanup()
-		return nil, 0, err
-	}
-
-	err = persistFooter(numDocs, storedIndexOffset, sectionsIndexOffset, chunkMode, cr.Sum32(), w, w.id)
-	if err != nil {
-		cleanup()
-		return nil, 0, err
-	}
-
-	err = br.Flush()
+	newDocNums, size, err := mergeSegmentBasesToWriter(segmentBases, drops, f,
+		[]byte(path), chunkMode, closeCh, s, config, stats)
 	if err != nil {
 		cleanup()
 		return nil, 0, err
@@ -147,6 +125,41 @@ func mergeSegmentBases(segmentBases []*SegmentBase, drops []*roaring.Bitmap, pat
 	err = f.Close()
 	if err != nil {
 		cleanup()
+		return nil, 0, err
+	}
+
+	return newDocNums, size, nil
+}
+
+// merges the segment bases into out, processing the data with the
+// writer callback for the given context
+func mergeSegmentBasesToWriter(segmentBases []*SegmentBase, drops []*roaring.Bitmap,
+	out io.Writer, context []byte, chunkMode uint32, closeCh chan struct{},
+	s seg.StatsReporter, config map[string]interface{}, stats *seg.Stats) (
+	[][]uint64, uint64, error) {
+	// buffer the output
+	br := bufio.NewWriterSize(out, DefaultFileMergerBufferSize)
+
+	// wrap it for counting (tracking offsets)
+	cr := NewCountHashWriterWithStatsReporter(br, s)
+	w, err := NewFileWriter(cr, context)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	newDocNums, numDocs, storedIndexOffset, _, _, sectionsIndexOffset, err :=
+		mergeToWriter(segmentBases, drops, chunkMode, w, closeCh, config, stats)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	err = persistFooter(numDocs, storedIndexOffset, sectionsIndexOffset, chunkMode, cr.Sum32(), w, w.id)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	err = br.Flush()
+	if err != nil {
 		return nil, 0, err
 	}
 

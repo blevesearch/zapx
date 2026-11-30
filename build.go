@@ -59,6 +59,29 @@ func (sb *SegmentBase) WriteTo(w io.Writer) (int64, error) {
 	return int64(n), err
 }
 
+// PersistToWriter writes the segment to w, processing it with the latest
+// writer callback for path, as Persist(path) would. Nothing is written to path.
+func (sb *SegmentBase) PersistToWriter(w io.Writer, path string) (int64, error) {
+	if w == nil {
+		return 0, fmt.Errorf("invalid writer found")
+	}
+
+	writer, err := NewFileWriter(nil, []byte(path))
+	if err != nil {
+		return 0, err
+	}
+	if writer.id == sb.fileReader.id {
+		n, err := persistSegmentBaseToWriter(sb, w)
+		return int64(n), err
+	}
+
+	closeCh := make(chan struct{})
+	defer close(closeCh)
+	_, n, err := mergeSegmentBasesToWriter([]*SegmentBase{sb}, []*roaring.Bitmap{nil},
+		w, []byte(path), DefaultChunkMode, closeCh, nil, nil, sb.stats)
+	return int64(n), err
+}
+
 // PersistSegmentBase persists SegmentBase in the zap file format.
 func PersistSegmentBase(sb *SegmentBase, path string) error {
 	// since in-memory data is not processed by any writer callback,

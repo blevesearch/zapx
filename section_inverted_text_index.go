@@ -453,9 +453,24 @@ func (i *invertedIndexOpaque) BytesRead() uint64 {
 
 func (i *invertedIndexOpaque) ResetBytesRead(uint64) {}
 
+// docCount is the number of documents this opaque is building for
+func (io *invertedIndexOpaque) docCount() int {
+	if io.streaming {
+		return int(io.numDocs)
+	}
+	return len(io.results)
+}
+
 func (io *invertedIndexOpaque) writeDicts(w *FileWriter) error {
-	if len(io.results) == 0 {
+	if io.docCount() == 0 {
 		return nil
+	}
+
+	// sort the dictionary keys for each field if needed
+	if io.streaming {
+		for _, dict := range io.DictKeys {
+			sort.Strings(dict)
+		}
 	}
 
 	dictOffsets := make([]uint64, len(io.FieldsInv))
@@ -469,8 +484,8 @@ func (io *invertedIndexOpaque) writeDicts(w *FileWriter) error {
 	// these int coders are initialized with chunk size 1024
 	// however this will be reset to the correct chunk size
 	// while processing each individual field-term section
-	tfEncoder := newChunkedIntCoder(1024, uint64(len(io.results)-1))
-	locEncoder := newChunkedIntCoder(1024, uint64(len(io.results)-1))
+	tfEncoder := newChunkedIntCoder(1024, uint64(io.docCount()-1))
+	locEncoder := newChunkedIntCoder(1024, uint64(io.docCount()-1))
 
 	var docTermMap [][]byte
 
@@ -482,10 +497,10 @@ func (io *invertedIndexOpaque) writeDicts(w *FileWriter) error {
 	}
 
 	for fieldID, terms := range io.DictKeys {
-		if cap(docTermMap) < len(io.results) {
-			docTermMap = make([][]byte, len(io.results))
+		if cap(docTermMap) < io.docCount() {
+			docTermMap = make([][]byte, io.docCount())
 		} else {
-			docTermMap = docTermMap[:len(io.results)]
+			docTermMap = docTermMap[:io.docCount()]
 			for docNum := range docTermMap { // reset the docTermMap
 				docTermMap[docNum] = docTermMap[docNum][:0]
 			}
@@ -508,12 +523,12 @@ func (io *invertedIndexOpaque) writeDicts(w *FileWriter) error {
 			if postingsBS != nil {
 				cardinality = postingsBS.GetCardinality()
 			}
-			chunkSize, err := getChunkSize(io.chunkMode, cardinality, uint64(len(io.results)))
+			chunkSize, err := getChunkSize(io.chunkMode, cardinality, uint64(io.docCount()))
 			if err != nil {
 				return err
 			}
-			tfEncoder.SetChunkSize(chunkSize, uint64(len(io.results)-1))
-			locEncoder.SetChunkSize(chunkSize, uint64(len(io.results)-1))
+			tfEncoder.SetChunkSize(chunkSize, uint64(io.docCount()-1))
+			locEncoder.SetChunkSize(chunkSize, uint64(io.docCount()-1))
 
 			postingsItr := postingsBS.Iterator()
 			for postingsItr.HasNext() {
@@ -634,7 +649,7 @@ func (io *invertedIndexOpaque) writeDicts(w *FileWriter) error {
 		if io.FieldsOptions[io.FieldsInv[fieldID]].SkipDVChunking() {
 			chunkSize = 1
 		}
-		fdvEncoder := newChunkedContentCoder(chunkSize, uint64(len(io.results)-1), w, false, io.FieldsOptions[io.FieldsInv[fieldID]].SkipDVCompression())
+		fdvEncoder := newChunkedContentCoder(chunkSize, uint64(io.docCount()-1), w, false, io.FieldsOptions[io.FieldsInv[fieldID]].SkipDVCompression())
 		if io.IncludeDocValues[fieldID] {
 			for docNum, docTerms := range docTermMap {
 				if fieldTermMap, ok := io.extraDocValues[docNum]; ok {
@@ -698,21 +713,90 @@ func (io *invertedIndexOpaque) writeDicts(w *FileWriter) error {
 	return nil
 }
 
+// growForPostingsID extends the per-postings-list arrays
+func (io *invertedIndexOpaque) growForPostingsID(pid int) {
+	for len(io.Postings) <= pid {
+		io.Postings = append(io.Postings, roaring.New())
+	}
+	for len(io.FreqNorms) <= pid {
+		io.FreqNorms = append(io.FreqNorms, nil)
+	}
+	for len(io.Locs) <= pid {
+		io.Locs = append(io.Locs, nil)
+	}
+	for len(io.numTermsPerPostingsList) <= pid {
+		io.numTermsPerPostingsList = append(io.numTermsPerPostingsList, 0)
+	}
+	for len(io.numLocsPerPostingsList) <= pid {
+		io.numLocsPerPostingsList = append(io.numLocsPerPostingsList, 0)
+	}
+}
+
+// growForField extends the per-field arrays
+func (io *invertedIndexOpaque) growForField(fieldID int) {
+	for len(io.Dicts) <= fieldID {
+		io.Dicts = append(io.Dicts, make(map[string]uint64))
+	}
+	for len(io.DictKeys) <= fieldID {
+		io.DictKeys = append(io.DictKeys, nil)
+	}
+	for len(io.reusableFieldTFs) <= fieldID {
+		io.reusableFieldTFs = append(io.reusableFieldTFs, nil)
+	}
+	for len(io.reusableFieldLens) <= fieldID {
+		io.reusableFieldLens = append(io.reusableFieldLens, 0)
+	}
+	for len(io.IncludeDocValues) <= fieldID {
+		io.IncludeDocValues = append(io.IncludeDocValues, false)
+	}
+}
+
+// getOrDefinePostingsID is realloc()'s term-discovery, done incrementally.
+func (io *invertedIndexOpaque) getOrDefinePostingsID(fieldID uint16, term string) int {
+	dict := io.Dicts[fieldID]
+	pidPlus1, exists := dict[term]
+	if !exists {
+		pidPlus1 = uint64(len(io.Postings) + 1)
+		dict[term] = pidPlus1
+		io.DictKeys[fieldID] = append(io.DictKeys[fieldID], term)
+		io.growForPostingsID(int(pidPlus1 - 1))
+	}
+	return int(pidPlus1 - 1)
+}
+
 func (io *invertedIndexOpaque) process(field index.Field, fieldID uint16, docNum uint32) {
 	if !io.init && io.results != nil {
 		io.realloc()
 		io.init = true
+	}
+	if io.streaming && fieldID != math.MaxUint16 {
+		io.growForField(int(fieldID))
+		// realloc() does this for the batch path. Without it a streaming
+		// segment writes no doc values at all, while its persisted field
+		// options still advertise them -- so sorting and faceting read
+		// nothing, and a merge looks for a reader that was never written.
+		if field != nil && field.Options().IncludeDocValues() {
+			io.IncludeDocValues[fieldID] = true
+		}
 	}
 
 	// if the fieldID is MaxUint16, it's mainly indicated that the caller has
 	// finished invoking the process() for every field on that doc.
 	if fieldID == math.MaxUint16 {
 		for fid, tfs := range io.reusableFieldTFs {
+			if tfs == nil || fid >= len(io.Dicts) {
+				continue
+			}
 			dict := io.Dicts[fid]
 			norm := math.Float32frombits(uint32(io.reusableFieldLens[fid]))
 
 			for term, tf := range tfs {
-				pid := dict[term] - 1
+				var pid uint64
+				if io.streaming {
+					pid = uint64(io.getOrDefinePostingsID(uint16(fid), term))
+				} else {
+					pid = dict[term] - 1
+				}
 				bs := io.Postings[pid]
 				bs.Add(uint32(docNum))
 
@@ -748,7 +832,15 @@ func (io *invertedIndexOpaque) process(field index.Field, fieldID uint16, docNum
 				}
 			}
 		}
-		for i := 0; i < len(io.FieldsInv); i++ { // clear these for reuse
+		// clear these for reuse
+		n := len(io.FieldsInv)
+		if n > len(io.reusableFieldLens) {
+			n = len(io.reusableFieldLens)
+		}
+		if n > len(io.reusableFieldTFs) {
+			n = len(io.reusableFieldTFs)
+		}
+		for i := 0; i < n; i++ {
 			io.reusableFieldLens[i] = 0
 			io.reusableFieldTFs[i] = nil
 		}
@@ -989,6 +1081,12 @@ type invertedIndexOpaque struct {
 	// indicates whethere the following structs are initialized
 	init bool
 
+	// streaming indicates the opaque is fed incrementally and never holds the
+	// segment's full document set -- each call carries one batch, not the
+	// segment -- so realloc()'s pre-sizing walk over results is unavailable
+	// and the backing arrays must grow on demand instead.
+	streaming bool
+
 	// FieldsMap adds 1 to field id to avoid zero value issues
 	//  name -> field id + 1
 	FieldsMap map[string]uint16
@@ -1117,5 +1215,15 @@ func (i *invertedIndexOpaque) Set(key string, val interface{}) {
 		i.FieldsInv = val.([]string)
 	case "numDocs":
 		i.numDocs = val.(uint64)
+	case "streaming":
+		i.streaming = val.(bool)
+		if i.streaming {
+			// nothing to pre-size from, so skip realloc() entirely
+			i.init = true
+			i.initDictsAndKeysFromFields()
+			if i.extraDocValues == nil {
+				i.extraDocValues = map[int]map[uint16][][]byte{}
+			}
+		}
 	}
 }

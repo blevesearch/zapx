@@ -44,6 +44,16 @@ type synonymIndexOpaque struct {
 	// indicates whether the following structs are initialized
 	init bool
 
+	// streaming indicates the opaque is fed incrementally and never holds the
+	// segment's full document set, so realloc()'s pre-sizing walk over results
+	// is unavailable and ids are assigned as terms arrive instead.
+	streaming bool
+
+	// synonymIDNext is realloc()'s sidNext kept across calls. Synonym ids come
+	// from one counter shared by every thesaurus, as the batch path assigns
+	// them, so a term's id means the same thing either way.
+	synonymIDNext uint32
+
 	// FieldsMap maps field name to field id and must be set in
 	// the index opaque using the key "fieldsMap"
 	// used for ensuring accurate mapping between fieldID and
@@ -108,6 +118,12 @@ func (so *synonymIndexOpaque) Set(key string, value interface{}) {
 		so.results = value.([]index.Document)
 	case "fieldsMap":
 		so.FieldsMap = value.(map[string]uint16)
+	case "streaming":
+		so.streaming = value.(bool)
+		if so.streaming {
+			// nothing to pre-size from, so skip realloc() entirely
+			so.init = true
+		}
 	}
 }
 
@@ -116,6 +132,8 @@ func (so *synonymIndexOpaque) Reset() (err error) {
 	// cleanup stuff over here
 	so.results = nil
 	so.init = false
+	so.streaming = false
+	so.synonymIDNext = 0
 	so.FieldsMap = nil
 	clear(so.ThesaurusMap)
 	so.ThesaurusInv = so.ThesaurusInv[:0]
@@ -152,8 +170,24 @@ func (so *synonymIndexOpaque) process(field index.SynonymField, fieldID uint16, 
 		so.init = true
 	}
 
+	// The batch path has realloc() define every thesaurus up front; streaming
+	// discovers them as fields arrive.
+	if so.streaming {
+		so.getOrDefineThesaurus(fieldID, field.Name())
+	}
+
 	// get the thesaurus id for this field
 	tid := so.FieldIDtoThesaurusID[fieldID]
+
+	if so.streaming {
+		field.IterateSynonyms(func(term string, synonyms []string) {
+			bs := so.Synonyms[so.getOrDefineSynonymPostingsID(tid, term)]
+			for _, syn := range synonyms {
+				bs.Add(encodeSynonym(so.getOrDefineSynonymID(tid, syn), docNum))
+			}
+		})
+		return
+	}
 
 	// get the thesaurus for this field
 	thesaurus := so.Thesauri[tid]
@@ -175,6 +209,35 @@ func (so *synonymIndexOpaque) process(field index.SynonymField, fieldID uint16, 
 // a one-time call to allocate memory for the thesauri and synonyms which takes
 // all the documents in the result batch and the fieldsMap and predetermines the
 // size of the data structures in the synonymIndexOpaque
+// getOrDefineSynonymPostingsID is realloc()'s per-term pid assignment, done
+// incrementally. Synonyms is indexed by a pid shared across every thesaurus, so
+// the new id is simply its current length and the bitmap is appended in step.
+func (so *synonymIndexOpaque) getOrDefineSynonymPostingsID(tid int, term string) uint64 {
+	thesaurus := so.Thesauri[tid]
+	pidPlus1, exists := thesaurus[term]
+	if !exists {
+		pidPlus1 = uint64(len(so.Synonyms) + 1)
+		thesaurus[term] = pidPlus1
+		so.ThesaurusKeys[tid] = append(so.ThesaurusKeys[tid], term)
+		so.Synonyms = append(so.Synonyms, roaring64.New())
+	}
+	return pidPlus1 - 1
+}
+
+// getOrDefineSynonymID is realloc()'s per-synonym sid assignment, done
+// incrementally.
+func (so *synonymIndexOpaque) getOrDefineSynonymID(tid int, syn string) uint32 {
+	termSynMap := so.SynonymTermToID[tid]
+	sid, exists := termSynMap[syn]
+	if !exists {
+		sid = so.synonymIDNext
+		termSynMap[syn] = sid
+		so.SynonymIDtoTerm[tid][sid] = syn
+		so.synonymIDNext++
+	}
+	return sid
+}
+
 func (so *synonymIndexOpaque) realloc() {
 	var pidNext int
 	var sidNext uint32
@@ -288,8 +351,18 @@ func (so *synonymIndexOpaque) grabBuf(size int) []byte {
 
 func (so *synonymIndexOpaque) writeThesauri(w *FileWriter) error {
 
-	if len(so.results) == 0 {
+	// Nothing was indexed. The batch path can test results; streaming never
+	// holds them, so test what both paths actually produce.
+	if len(so.ThesaurusInv) == 0 {
 		return nil
+	}
+
+	// realloc() sorts these for the batch path. Streaming appends terms in
+	// arrival order, and the FST builder requires them ascending.
+	if so.streaming {
+		for _, thes := range so.ThesaurusKeys {
+			sort.Strings(thes)
+		}
 	}
 
 	thesOffsets := make([]uint64, len(so.ThesaurusInv))

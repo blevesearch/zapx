@@ -1015,10 +1015,45 @@ func (vo *vectorIndexOpaque) process(field index.VectorField, fieldID uint16, do
 			vo.fieldVectorIndex[fieldID] = content
 		}
 		// track the vector data and docIDs
-		content.vectors = append(content.vectors, vector...)
-		content.vecDocIDs = append(content.vecDocIDs, docNum)
+		content.vectors = appendVectors(content.vectors, vector)
+		content.vecDocIDs = appendVecDocIDs(content.vecDocIDs, docNum)
 	}
 	atomic.AddUint64(&vo.stats.TotNewVectorsProcessed, uint64(numVectors))
+}
+
+// vectorGrowthFloorDocs is the number of documents' worth of vectors the first
+// growth step reserves when the document count is not known up front.
+const vectorGrowthFloorDocs = 64
+
+// appendVectors appends src to dst, doubling capacity whenever it must grow
+func appendVectors(dst, src []float32) []float32 {
+	if cap(dst)-len(dst) >= len(src) {
+		return append(dst, src...)
+	}
+	newCap := cap(dst) * 2
+	if newCap == 0 {
+		newCap = len(src) * vectorGrowthFloorDocs
+	}
+	for newCap-len(dst) < len(src) {
+		newCap *= 2
+	}
+	grown := make([]float32, len(dst), newCap)
+	copy(grown, dst)
+	return append(grown, src...)
+}
+
+// appendVecDocIDs is appendVectors for the parallel doc-number slice.
+func appendVecDocIDs(dst []uint32, docNum uint32) []uint32 {
+	if cap(dst) > len(dst) {
+		return append(dst, docNum)
+	}
+	newCap := cap(dst) * 2
+	if newCap == 0 {
+		newCap = vectorGrowthFloorDocs
+	}
+	grown := make([]uint32, len(dst), newCap)
+	copy(grown, dst)
+	return append(grown, docNum)
 }
 
 func (v *faissVectorIndexSection) getVectorIndexOpaque(opaque map[int]resetable) *vectorIndexOpaque {
@@ -1127,6 +1162,13 @@ func (v *vectorIndexOpaque) Set(key string, val interface{}) {
 
 	case "results":
 		v.numDocs = len(val.([]index.Document))
+	case "numDocs":
+		// the streaming builder reports a count rather than the document slice,
+		// and only at Done(). Too late to pre-size the vector slices, but it
+		// keeps numDocs honest for anything else that reads it.
+		if n, ok := val.(uint64); ok {
+			v.numDocs = int(n)
+		}
 	case "stats":
 		v.stats = val.(*seg.Stats)
 	}
